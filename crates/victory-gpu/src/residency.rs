@@ -89,6 +89,11 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
+    // Under host memory pressure no new staging blocks outside the bake:
+    // they are the PC's memory, which is what ran out (#150).
+    if pressured() && !bake {
+        return false;
+    }
     has_growth_reserve(sample_commit(now), bake)
 }
 
@@ -102,6 +107,20 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
         physical < 5 * GIB || commit < 6 * GIB
     } else {
         physical <= 3 * GIB || commit <= 4 * GIB
+    }
+}
+
+/// Optional earlier pressure admission from WASDeKeys' low-end Windows profile.
+/// Keep the LITE thresholds by default; earlier throttling can starve texture loads.
+fn early_pressure(was: bool, physical: u64, commit: u64) -> bool {
+    static EARLY: OnceLock<bool> = OnceLock::new();
+    if !*EARLY.get_or_init(|| std::env::var_os("CUNEUS_EARLY_PRESSURE").is_some_and(|v| v == "1")) {
+        return next_pressure(was, physical, commit);
+    }
+    if was {
+        physical < 6 * GIB || commit < 6 * GIB
+    } else {
+        physical <= 4 * GIB || commit <= 4 * GIB
     }
 }
 
@@ -135,7 +154,7 @@ pub(crate) fn refresh() {
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = PRESSURED.load(Ordering::Relaxed);
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = early_pressure(was, physical, commit);
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {

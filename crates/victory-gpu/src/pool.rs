@@ -79,7 +79,7 @@ fn configured_staging_spares() -> usize {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .map(|v| v.min(STAGING_KEPT))
     });
-    asked.unwrap_or(if crate::residency::limited_host_ram() { 4 } else { STAGING_KEPT })
+    asked.unwrap_or(if crate::residency::limited_host_ram() { 2 } else { STAGING_KEPT })
 }
 
 fn staging_spares() -> usize {
