@@ -9923,8 +9923,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    mapped(&self.device)?;
+                    resident_soon(&self.device, b, true)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
