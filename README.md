@@ -16,6 +16,7 @@ A lightweight community fork of [VIctory](https://github.com/Marvisak/VIctory) (
 * **Low-fragmentation VRAM pool & fast scene streaming (anti pop-in):**
   * `VICTORY_POOL_BLOCK_MB=4` (4 MiB texture pool blocks) to cut trapped free holes in 4 GB VRAM without committed-resource fence stalls.
   * 4 Copy-Queue upload-ahead workers (`texture/ahead.rs`, 64 MiB in-flight, 24 MiB / 128-texture batches), `16,384`-slot scan window per pass, ~1.4 s retry cap on partially-mapped slots (`draw.rs`), `128 MiB / 35 ms` early pre-draw upload pass, and adaptive `VICTORY_MAP_THREADS=auto`.
+* **Experimental asynchronous D3D12 residency (`VICTORY_RESIDENT_LATER=1`):** queues new allocations with `ID3D12Device3::EnqueueMakeResident`; CPU descriptor publication waits for residency and mapping, while host graphics/copy submissions wait on the residency fence on the GPU. Off by default; use `Play-Cuneus-Async-Residency.cmd` for an A/B run. No FPS gain is claimed until measured.
 
 * **16 GB RAM post-scene OOM crash fix & faster first-world load (v5.2 patch):**
   * **WDDM `SHARED` GPU memory pressure guard (`residency.rs`, `host.rs`):** tracks WDDM `SHARED` GPU memory usage (`80%` pressured / `88%` critical) alongside OS commit so 16 GB RAM systems (8 GB WDDM shared cap) flush retired buffers immediately (`bury_lag=0`), trim scratch/staging/snapshot pools, and retry `E_OUTOFMEMORY` (`0x8007000E`) preludes instead of crashing after scene transitions ([#4](https://github.com/vix0e0e/VIctory-LITE/issues/4)).

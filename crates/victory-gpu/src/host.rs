@@ -5,7 +5,7 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -349,6 +349,137 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
 
 /// Times, microseconds and the longest of [`resident`].
 static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether to ask the driver to make new memory resident asynchronously
+/// (VICTORY_RESIDENT_LATER=1). Off by default until measured on the target
+/// GPU. The descriptor and queue waits below preserve the old safety ordering.
+fn resident_later() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENT_LATER").is_some_and(|v| v == "1"))
+}
+
+/// The device and fence shared by asynchronous residency requests.
+static LATER: OnceLock<Option<(ID3D12Device3, ID3D12Fence)>> = OnceLock::new();
+/// The newest residency request and the newest one settled for CPU descriptor writes.
+static ASKED: AtomicU64 = AtomicU64::new(0);
+static SETTLED: AtomicU64 = AtomicU64::new(0);
+/// Requests, time spent enqueueing, CPU settles, time spent settling, longest settle,
+/// and GPU queue waits.
+static LATER_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// New memory is resident when this returns in the default path. In the
+/// asynchronous path the request is queued and synchronized before use.
+pub(crate) fn resident_soon(device: &ID3D12Device, object: &impl Interface, map: bool) -> windows::core::Result<()> {
+    if !wait_resident() {
+        return Ok(());
+    }
+    if resident_later()
+        && let Some((asker, fence)) = LATER
+            .get_or_init(|| {
+                let made = device.cast::<ID3D12Device3>().and_then(|d| {
+                    // SAFETY: creating a fence owned by this D3D12 device.
+                    let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
+                    Ok((d, fence))
+                });
+                if let Err(e) = &made {
+                    tracing::warn!(error = %e, "no EnqueueMakeResident: new memory is waited for where it is made");
+                }
+                made.ok()
+            })
+            .as_ref()
+    {
+        static ASKING: Mutex<()> = Mutex::new(());
+        let started = std::time::Instant::now();
+        let object: ID3D12Pageable = object.cast()?;
+        let _one = ASKING.lock().unwrap_or_else(|e| e.into_inner());
+        let value = ASKED.load(Ordering::Relaxed) + 1;
+        // SAFETY: a live heap or resource of this device, and our fence.
+        unsafe { asker.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_NONE, &[Some(object)], fence, value)? };
+        ASKED.store(value, Ordering::Release);
+        LATER_STATS[0].fetch_add(1, Ordering::Relaxed);
+        LATER_STATS[1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        return Ok(());
+    }
+    resident(device, object)?;
+    if map { mapped(device) } else { Ok(()) }
+}
+
+/// Ensures all queued residency requests are complete and their mappings
+/// are ready before a CPU-visible descriptor slot is published.
+pub(crate) fn settle() {
+    let asked = ASKED.load(Ordering::Acquire);
+    if asked != SETTLED.load(Ordering::Acquire) {
+        wait_asked(asked);
+    }
+}
+
+#[cold]
+fn wait_asked(asked: u64) {
+    static WAITING: Mutex<Option<usize>> = Mutex::new(None);
+    let Some(Some((asker, fence))) = LATER.get() else { return };
+    let started = std::time::Instant::now();
+    let mut event = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    if SETTLED.load(Ordering::Acquire) >= asked {
+        return;
+    }
+    // SAFETY: our fence and an event used by only the holder of WAITING.
+    unsafe {
+        if fence.GetCompletedValue() < asked {
+            if event.is_none() {
+                *event = CreateEventW(None, false, false, None).ok().map(|e| e.0 as usize);
+            }
+            match event.map(|e| HANDLE(e as *mut _)) {
+                Some(e) if fence.SetEventOnCompletion(asked, e).is_ok() => {
+                    WaitForSingleObject(e, INFINITE);
+                }
+                _ => {
+                    while fence.GetCompletedValue() < asked {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(device) = asker.cast::<ID3D12Device>()
+        && let Err(e) = mapped(&device)
+    {
+        tracing::warn!(error = %e, "new memory not waited for until it is mapped");
+    }
+    SETTLED.fetch_max(asked, Ordering::Release);
+    let us = started.elapsed().as_micros() as u64;
+    let n = LATER_STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
+    LATER_STATS[3].fetch_add(us, Ordering::Relaxed);
+    LATER_STATS[4].fetch_max(us, Ordering::Relaxed);
+    if n == 1 || n.is_multiple_of(200) {
+        let ms = |i: usize| LATER_STATS[i].load(Ordering::Relaxed) as f64 / 1000.0;
+        tracing::info!(
+            "new memory asked for asynchronously (VICTORY_RESIDENT_LATER=1): {} requests, {:.1} ms enqueueing; CPU settles {n} times, {:.1} ms including mapping, longest {:.1} ms; GPU queue waits {} times",
+            LATER_STATS[0].load(Ordering::Relaxed),
+            ms(1),
+            ms(3),
+            ms(4),
+            LATER_STATS[5].load(Ordering::Relaxed)
+        );
+    }
+}
+
+/// Orders future command lists after the latest asynchronous residency request.
+pub(crate) fn before_send(queue: &ID3D12CommandQueue) -> windows::core::Result<()> {
+    let asked = ASKED.load(Ordering::Acquire);
+    if asked == 0 {
+        return Ok(());
+    }
+    let Some(Some((_, fence))) = LATER.get() else { return Ok(()) };
+    // SAFETY: our fence and a live command queue from the same device.
+    unsafe {
+        if fence.GetCompletedValue() < asked {
+            queue.Wait(fence, asked)?;
+            LATER_STATS[5].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    Ok(())
+}
+
 
 /// Whether memory the card was given stays with it while there is room (on
 /// by default; `VICTORY_KEEP_FREED=0`: it is given back as before). A shader
@@ -4563,6 +4694,7 @@ impl Host {
                         }
                     }
                     list.Close()?;
+                    before_send(&self.queue)?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })()
@@ -4917,6 +5049,7 @@ impl Host {
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
                 let _fetching = crate::timeline::span("landing: fetching pieces");
                 if let Some(queue) = &copy_queue {
+                    before_send(queue)?;
                     queue.ExecuteCommandLists(&lists);
                     queue.Signal(&fence, sent)?;
                     meanwhile();
@@ -4929,6 +5062,7 @@ impl Host {
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                before_send(&self.queue)?;
                 self.queue.ExecuteCommandLists(&lists);
                 let after = *order;
                 drop(order);
@@ -5223,6 +5357,7 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
+                    before_send(&self.queue)?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent();
                     *submitted += 1;
@@ -5891,6 +6026,9 @@ impl Host {
             let signalled = unsafe {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
+                    if let Err(e) = before_send(&self.queue) {
+                        fail(format_args!("new memory was not resident before host submission ({e})"));
+                    }
                     self.queue.ExecuteCommandLists(&lists[from..to]);
                     from = to;
                 }
@@ -5946,6 +6084,9 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
+                if let Err(e) = before_send(&self.queue) {
+                    fail(format_args!("new memory was not resident before host submission ({e})"));
+                }
                 self.queue.ExecuteCommandLists(group);
                 self.card_sent();
                 let waited = self
