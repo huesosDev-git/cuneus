@@ -524,6 +524,8 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
+    /// Current recording's descriptor slab: title heap, host heap id, next, remaining.
+    dynamic_slab: Option<(usize, u64, u32, u32)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -547,6 +549,43 @@ impl Drop for State {
 }
 
 impl State {
+    /// Allocate from a recording-local slab when enabled. The entire slab is
+    /// retained in dynamic until the existing fence-safe release path runs.
+    fn alloc_dynamic(
+        dynamic: &mut Vec<(usize, u64, u32, u32)>,
+        slab: &mut Option<(usize, u64, u32, u32)>,
+        heap: usize,
+        host: &crate::descriptor::host::HostHeap,
+        n: u32,
+    ) -> Option<u32> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let id = host.id();
+        const SLAB: u32 = 128;
+        if n != 0 && n <= SLAB && *ON.get_or_init(|| std::env::var("VICTORY_DYNAMIC_SLABS").as_deref() == Ok("1")) {
+            if let Some((h, generation, next, remaining)) = slab.as_mut()
+                && *h == heap && *generation == id && *remaining >= n
+            {
+                let first = *next;
+                *next += n;
+                *remaining -= n;
+                return Some(first);
+            }
+            // Do not wait for a whole slab under descriptor pressure.
+            if let Some(first) = host.dynamic(SLAB) {
+                dynamic.push((heap, id, first, SLAB));
+                *slab = Some((heap, id, first + n, SLAB - n));
+                return Some(first);
+            }
+        }
+        // Preserve the original exact-size allocation and fence retry.
+        let first = host.dynamic(n).or_else(|| {
+            crate::host::settle_for_fence();
+            host.dynamic(n)
+        })?;
+        dynamic.push((heap, id, first, n));
+        Some(first)
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
     /// until the title resets the list. A frame of the opening cutscene
@@ -562,6 +601,7 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
+        self.dynamic_slab = None;
         for (heap, id, first, n) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, id, first, n);
         }
@@ -1984,13 +2024,9 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1).or_else(|| {
-                    crate::host::settle_for_fence();
-                    host.dynamic(1)
-                }) else {
+                let Some(index) = Self::alloc_dynamic(&mut self.dynamic, &mut self.dynamic_slab, key.0, host, 1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, host.id(), index, 1));
                 if let Some((a, s)) = &shadow {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -2058,13 +2094,9 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1).or_else(|| {
-                    crate::host::settle_for_fence();
-                    host.dynamic(1)
-                }) else {
+                let Some(index) = Self::alloc_dynamic(&mut self.dynamic, &mut self.dynamic_slab, key.0, host, 1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, host.id(), index, 1));
                 self.root_srv_slots
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 match &shadow {
@@ -2694,7 +2726,9 @@ impl State {
         // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
-        let (per_frame, span) = if catchup && on_time >= 1024 { (per_frame * 3, span * 3) } else { (per_frame, span) };
+        let pressured = crate::residency::pressured();
+        let catchup_active = catchup && on_time >= 1024 && room && !pressured;
+        let (per_frame, span) = if catchup_active { (per_frame * 3, span * 3) } else { (per_frame, span) };
         let span = adaptive_texture_span(span, on_time as usize);
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
@@ -4023,18 +4057,15 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
-            let Some(first) = host.dynamic(n).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(n)
-            }) else {
+            let Some(first) = Self::alloc_dynamic(
+                &mut self.dynamic, &mut self.dynamic_slab, std::ptr::from_ref(heap) as usize, host, n,
+            ) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
                 continue;
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
