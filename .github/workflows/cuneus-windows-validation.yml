@@ -1,0 +1,38 @@
+name: Cuneus Windows validation
+
+on:
+  push:
+    branches: [cuneus/fork-integration]
+    paths-ignore: ['**/*.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check pinned Rust toolchain
+        run: |
+          rustup show
+          cargo --version
+      - name: Build release
+        run: cargo build --locked --release -p victory
+      - name: Upload release executable and 4 GB launcher
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuneus-windows-x64-${{ github.sha }}
+          path: |
+            target/release/victory.exe
+            Play-4GB-VRAM.cmd
+          if-no-files-found: error
+      - name: Test texture formats
+        run: cargo test --locked --release -p victory-formats --lib
+      - name: Test GPU library (non-ignored tests)
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --release -p victory-gpu --lib
